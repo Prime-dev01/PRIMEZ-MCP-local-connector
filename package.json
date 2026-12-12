@@ -1,7 +1,7 @@
 {
   "name": "primez-mcp-local-connector",
-  "version": "0.1.0",
-  "description": "Local, read-only MCP connector for authorized PRIMEz development projects.",
+  "version": "0.2.0",
+  "description": "Local MCP connector for authorized PRIMEz development projects: workspace file tools, a loopback Roblox executor bridge, and PRIMEz cloud fallback for read-only diagnostics.",
   "type": "module",
   "main": "src/index.js",
   "bin": {
@@ -10,19 +10,28 @@
   "files": [
     "src/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "start": "node src/index.js",
-    "check": "node --check src/index.js"
+    "check": "node --check src/index.js && node --check src/bridge-server.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs"
   },
-  "keywords": ["mcp", "primez", "model-context-protocol", "roblox-studio", "luau"],
+  "keywords": [
+    "mcp",
+    "primez",
+    "model-context-protocol",
+    "roblox-studio",
+    "luau"
+  ],
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/server": "^2.5.0",
+    "luaparse": "^0.3.1",
     "zod": "^4.1.0"
   }
 }
