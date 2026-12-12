@@ -57,10 +57,29 @@ local function sanitize(value, depth, seen)
 			return "<cycle>"
 		end
 		seen[value] = true
+		-- Dense 1..n arrays keep numeric keys so HttpService:JSONEncode
+		-- emits a JSON array; sparse/mixed tables become string-keyed objects.
+		local count = 0
+		local maxIndex = 0
+		local dense = true
+		for k in pairs(value) do
+			count += 1
+			if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+				dense = false
+			else
+				maxIndex = math.max(maxIndex, k)
+			end
+		end
 		local out = {}
-		for k, v in pairs(value) do
-			local key = typeof(k) == "string" and k or tostring(k)
-			out[key] = sanitize(v, depth + 1, seen)
+		if dense and count > 0 and maxIndex == count then
+			for i = 1, count do
+				out[i] = sanitize(value[i], depth + 1, seen)
+			end
+		else
+			for k, v in pairs(value) do
+				local key = typeof(k) == "string" and k or tostring(k)
+				out[key] = sanitize(v, depth + 1, seen)
+			end
 		end
 		seen[value] = nil
 		return out

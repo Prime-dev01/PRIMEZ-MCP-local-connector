@@ -82,6 +82,15 @@ after(() => {
   conn.close();
 });
 
+test("GET /script.luau serves the in-game bridge loader", async () => {
+  const res = await fetch(base + "/script.luau");
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /PRIMEz MCP/);
+  assert.match(text, /register/);
+  assert.match(text, /poll\?clientId=/);
+});
+
 test("bridge_status lists the connected local client", async () => {
   const msg = await conn.callTool("bridge_status", {});
   const text = conn.resultText(msg);
