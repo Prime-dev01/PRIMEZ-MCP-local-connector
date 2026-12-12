@@ -35,6 +35,15 @@ function safeRelative(input) {
   return resolved;
 }
 
+async function safeDirectory(input) {
+  const candidate = safeRelative(input);
+  const real = await fs.realpath(candidate);
+  if (!insideRoot(real)) throw new Error("Resolved directory is outside the authorized project directory.");
+  const stat = await fs.stat(real);
+  if (!stat.isDirectory()) throw new Error("The requested path is not a directory.");
+  return real;
+}
+
 function isSensitive(filePath) {
   const parts = path.relative(root, filePath).split(path.sep);
   return parts.some((part) => SENSITIVE_NAMES.has(part) || part.startsWith(".env."));
@@ -73,7 +82,7 @@ server.registerTool(
   {
     title: "Project information",
     description: "Returns the authorized project root and basic project metadata.",
-    inputSchema: {}
+    inputSchema: z.object({})
   },
   async () => {
     let packageName = null;
@@ -106,9 +115,7 @@ server.registerTool(
     }
   },
   async ({ path: relativePath, maxDepth }) => {
-    const target = safeRelative(relativePath);
-    const stat = await fs.stat(target);
-    if (!stat.isDirectory()) throw new Error("The requested path is not a directory.");
+    const target = await safeDirectory(relativePath);
     const results = [];
     await walk(target, results, maxDepth);
     return { content: [{ type: "text", text: results.join("\n") || "No eligible files found." }] };
@@ -150,9 +157,7 @@ server.registerTool(
     }
   },
   async ({ query, path: relativePath, maxResults }) => {
-    const target = safeRelative(relativePath);
-    const stat = await fs.stat(target);
-    if (!stat.isDirectory()) throw new Error("The requested path is not a directory.");
+    const target = await safeDirectory(relativePath);
     const files = [];
     await walk(target, files, 8);
     const matches = [];
