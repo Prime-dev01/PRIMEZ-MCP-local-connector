@@ -65,6 +65,28 @@ npx -y primez-mcp-local-connector
 
 Restart the agent after saving its configuration.
 
+## One-prompt setup for AI agents
+
+Paste this into any AI assistant (Claude Code, Cursor, OpenCode…) — it is
+self-contained, everything needed is in the prompt:
+
+```text
+Set up and run the PRIMEz MCP local connector now — don't just explain, do each step:
+1) git clone https://github.com/Prime-dev01/PRIMEZ-MCP-local-connector.git
+2) cd PRIMEZ-MCP-local-connector && npm install
+3) Run the server in a terminal and KEEP it open: npm start
+   (bridge listens on http://127.0.0.1:16384 — if the port is busy, set PRIMEZ_BRIDGE_PORT=16385)
+4) Add this MCP server config to my AI app, then restart/reload MCP servers:
+{ "mcpServers": { "primez": { "command": "node", "args": ["<CLONED_PATH>/PRIMEZ-MCP-local-connector/src/index.js"], "env": { "PRIMEZ_PROJECT_ROOT": "<MY_PROJECT_FOLDER>" } } } }
+5) Call bridge_status — confirm the bridge is listening (0 clients is OK for now).
+6) Wait for me to say "done". I will execute this in my executor/cheat:
+local req = (syn and syn.request) or request or http_request
+local res = req({ Url = "http://127.0.0.1:16384/script.luau", Method = "GET" })
+loadstring(res.Body or res.body)()
+7) After my "done", call bridge_status again, confirm my Roblox client is connected, then run get_game_info and get_local_player and summarize the results.
+Rules: local mode only — do not ask for any cloud key. If bridge_status shows 0 clients, remind me the npm start terminal from step 3 must stay open.
+```
+
 ## Environment variables
 
 | Variable | Default | Meaning |

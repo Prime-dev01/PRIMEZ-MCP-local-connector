@@ -26,11 +26,12 @@ local function headers(extra)
 end
 
 local function httpRequest(options)
-	if typeof(request) ~= "function" then
-		error("This executor does not expose the global `request` function, which the PRIMEz bridge needs for HTTP polling.")
+	local reqFn = (syn and syn.request) or request or http_request or (http and http.request)
+	if typeof(reqFn) ~= "function" then
+		error("This executor does not expose an HTTP request function (request / syn.request / http_request), which the PRIMEz bridge needs for HTTP polling.")
 	end
 	options.Headers = headers(options.Headers)
-	return request(options)
+	return reqFn(options)
 end
 
 -- Convert arbitrary Luau values into JSON-safe data (depth/cycle bounded).
@@ -503,6 +504,74 @@ end
 -- Cloud-compatible alias: the PRIMEz cloud calls this get_script_source.
 Handlers["get-script-source"] = Handlers["get-script-content"]
 
+-- In-game activity toast: visible proof of connect + every MCP command.
+local _mcpUiList = nil
+local function mcpNotify(text, color)
+	local ok, label = pcall(function()
+		local parent = nil
+		pcall(function()
+			if gethui then parent = gethui() end
+		end)
+		if not parent then
+			local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+			if okCore then parent = coreGui end
+		end
+		if not parent then
+			local players = game:GetService("Players")
+			parent = players.LocalPlayer:WaitForChild("PlayerGui", 5)
+		end
+		if not parent then return nil end
+		local gui = parent:FindFirstChild("PRIMEzMcpGui")
+		if not gui then
+			gui = Instance.new("ScreenGui")
+			gui.Name = "PRIMEzMcpGui"
+			gui.ResetOnSpawn = false
+			gui.DisplayOrder = 999
+			local frame = Instance.new("Frame")
+			frame.Name = "List"
+			frame.Position = UDim2.new(0, 12, 1, -12)
+			frame.AnchorPoint = Vector2.new(0, 1)
+			frame.Size = UDim2.new(0, 340, 0, 0)
+			frame.AutomaticSize = Enum.AutomaticSize.Y
+			frame.BackgroundTransparency = 1
+			local layout = Instance.new("UIListLayout")
+			layout.Padding = UDim.new(0, 6)
+			layout.SortOrder = Enum.SortOrder.LayoutOrder
+			layout.Parent = frame
+			frame.Parent = gui
+			_mcpUiList = frame
+			gui.Parent = parent
+		else
+			_mcpUiList = gui:FindFirstChild("List")
+		end
+		if not _mcpUiList then return nil end
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundColor3 = Color3.fromRGB(8, 12, 22)
+		lbl.BackgroundTransparency = 0.25
+		lbl.BorderSizePixel = 0
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 13
+		lbl.TextColor3 = color or Color3.fromRGB(220, 230, 255)
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Size = UDim2.new(1, 0, 0, 24)
+		lbl.Text = " " .. tostring(text)
+		lbl.Parent = _mcpUiList
+		local labels = {}
+		for _, ch in ipairs(_mcpUiList:GetChildren()) do
+			if ch:IsA("TextLabel") then labels[#labels + 1] = ch end
+		end
+		while #labels > 6 do
+			table.remove(labels, 1):Destroy()
+		end
+		task.delay(6, function()
+			if lbl.Parent then lbl:Destroy() end
+		end)
+		return lbl
+	end)
+	if ok then return label end
+	return nil
+end
+
 local function respond(payload)
 	local ok, err = pcall(function()
 		httpRequest({
@@ -523,8 +592,16 @@ local function handleMessage(data)
 		respond({ id = data.id, success = false, error = "Unknown bridge call type: " .. tostring(data.type) })
 		return
 	end
+	local startedAt = os.clock()
+	local runningLabel = mcpNotify("▶ " .. tostring(data.type), Color3.fromRGB(147, 197, 253))
 	local ok, result = pcall(handler, data)
 	if not ok then
+		if runningLabel then
+			pcall(function()
+				runningLabel.Text = " ✗ " .. tostring(data.type) .. ": " .. tostring(result):sub(1, 70)
+				runningLabel.TextColor3 = Color3.fromRGB(252, 165, 165)
+			end)
+		end
 		respond({ id = data.id, success = false, error = tostring(result) })
 		return
 	end
@@ -536,12 +613,29 @@ local function handleMessage(data)
 		respond({ id = data.id, success = false, error = "Failed to encode result: " .. tostring(encodeErr) })
 		return
 	end
+	if runningLabel then
+		pcall(function()
+			runningLabel.Text = " ✓ " .. tostring(data.type) .. " (" .. string.format("%.1fs", os.clock() - startedAt) .. ")"
+			runningLabel.TextColor3 = Color3.fromRGB(110, 231, 183)
+		end)
+	end
 	respond({ id = data.id, success = true, output = encoded })
 end
 
 getgenv().PRIMEZ_MCP_Loaded = true
-register()
+
+-- Poll loop on its own thread: a blocking top-level while-loop starves the
+-- execute thread and can freeze/crash weak PC executors (Xeno/Solara class).
+-- Registration retries with waits instead of erroring the chunk to death.
+task.spawn(function()
+local regOk, regErr = pcall(register)
+while not regOk do
+warn("[PRIMEz MCP] register failed, retrying: " .. tostring(regErr))
+task.wait(2)
+regOk, regErr = pcall(register)
+end
 print("[PRIMEz MCP] bridge connected to " .. BridgeURL .. " as client " .. tostring(clientId))
+mcpNotify("✓ Connected — local MCP bridge", Color3.fromRGB(110, 231, 183))
 
 while true do
 	-- clientId is a server-generated UUID, so plain concatenation is URL-safe.
@@ -578,5 +672,9 @@ while true do
 				task.wait(5)
 			end
 		end
+		task.wait(0.05)
 	end
-end
+	end
+end)
+
+return true
