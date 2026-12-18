@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 import { BridgeHub, createBridgeServer } from "./bridge-server.js";
+import { analyzeLuau } from "./luau-analyze.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const MAX_FILE_BYTES = 256 * 1024;
+const MAX_WRITE_BYTES = 256 * 1024;
 const MAX_RESULTS = 100;
 const MAX_SCRIPT_SOURCE_CHARS = 64 * 1024;
 const IGNORED_DIRS = new Set([
@@ -81,6 +85,158 @@ async function walk(dir, results, maxDepth, depth = 0) {
     if (!isSensitive(full)) results.push(path.relative(root, full));
   }
 }
+
+// ---------- Safe workspace writes (write_project_file / create_script_template) ----------
+
+const WRITE_EXTENSIONS = new Set([
+  ".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".json",
+  ".md", ".mdx", ".txt", ".html", ".css", ".scss",
+  ".lua", ".luau", ".yaml", ".yml", ".toml", ".py",
+  ".sh", ".bat", ".ps1", ".sql", ".xml", ".svg",
+]);
+
+// Every existing path component is realpath-checked against the workspace
+// root, so an existing symlinked directory cannot be used to escape it.
+function safeWriteFile(rootDir, relativePath, content, { overwrite = false } = {}) {
+  const input = String(relativePath || "").trim();
+  if (!input || input.includes("\0") || path.isAbsolute(input)) {
+    throw new Error("Provide a relative path inside the authorized project directory.");
+  }
+  const candidate = path.resolve(rootDir, input);
+  if (!insideRoot(candidate) || candidate === rootDir) {
+    throw new Error("Path is outside the authorized project directory.");
+  }
+  const relative = path.relative(rootDir, candidate);
+  if (isSensitive(candidate)) throw new Error("Sensitive paths are not exposed by PRIMEz MCP.");
+  if (!WRITE_EXTENSIONS.has(path.extname(candidate).toLowerCase())) {
+    throw new Error("This file type is not available through PRIMEz MCP.");
+  }
+
+  const parts = relative.split(path.sep);
+  let cursor = rootDir;
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    cursor = path.join(cursor, parts[index]);
+    if (fsSync.existsSync(cursor)) {
+      const real = fsSync.realpathSync(cursor);
+      if (!insideRoot(real)) throw new Error("Symlink target is outside the authorized project directory.");
+      if (!fsSync.statSync(real).isDirectory()) throw new Error("A parent path is not a directory: " + parts[index]);
+    }
+  }
+  const existedBefore = fsSync.existsSync(candidate);
+  if (existedBefore) {
+    const real = fsSync.realpathSync(candidate);
+    if (!insideRoot(real)) throw new Error("Symlink target is outside the authorized project directory.");
+    if (!overwrite) throw new Error("File already exists — pass overwrite=true to replace it.");
+    if (!fsSync.statSync(real).isFile()) throw new Error("The target path is not a regular file.");
+  }
+  fsSync.mkdirSync(path.dirname(candidate), { recursive: true });
+  const body = String(content == null ? "" : content);
+  if (Buffer.byteLength(body, "utf8") > MAX_WRITE_BYTES) {
+    throw new Error("Content exceeds the 256 KB write limit.");
+  }
+  if (body.includes("\0")) throw new Error("Binary content (NUL bytes) is not allowed.");
+  fsSync.writeFileSync(candidate, body, "utf8");
+  return {
+    written: true,
+    path: relative.split(path.sep).join("/"),
+    bytes: Buffer.byteLength(body, "utf8"),
+    created: !existedBefore,
+    overwritten: existedBefore && overwrite,
+  };
+}
+
+const SCRIPT_TEMPLATES = {
+  module: {
+    extension: ".luau",
+    description: "ModuleScript with a proper return table.",
+    content: [
+      "--!strict",
+      "-- PRIMEz template: ModuleScript",
+      "",
+      "local Module = {}",
+      "",
+      "function Module.init()",
+      "\t-- one-time setup",
+      "end",
+      "",
+      "function Module.start()",
+      "\t-- long-running work; use task.wait(), never a tight loop:",
+      "\t-- while running do",
+      "\t-- \ttask.wait(0.1)",
+      "\t-- end",
+      "end",
+      "",
+      "function Module.stop()",
+      "\t-- disconnect connections and clean up here",
+      "end",
+      "",
+      "return Module",
+      "",
+    ].join("\n"),
+  },
+  local_script: {
+    extension: ".client.luau",
+    description: "LocalScript starter with service wiring and a safe update loop.",
+    content: [
+      "-- PRIMEz template: LocalScript",
+      "",
+      'local Players = game:GetService("Players")',
+      'local RunService = game:GetService("RunService")',
+      "",
+      "local player = Players.LocalPlayer",
+      "",
+      "local connections = {}",
+      "",
+      "local function onHeartbeat(deltaTime)",
+      "\t-- per-frame work (keep it light)",
+      "end",
+      "",
+      "table.insert(connections, RunService.Heartbeat:Connect(onHeartbeat))",
+      "",
+      "Players.PlayerRemoving:Connect(function(leaving)",
+      "\tif leaving == player then",
+      "\t\tfor _, connection in ipairs(connections) do connection:Disconnect() end",
+      "\t\ttable.clear(connections)",
+      "\tend",
+      "end)",
+      "",
+    ].join("\n"),
+  },
+  server_script: {
+    extension: ".server.luau",
+    description: "Server Script starter with remote-event pattern.",
+    content: [
+      "-- PRIMEz template: Server Script",
+      "",
+      'local ReplicatedStorage = game:GetService("ReplicatedStorage")',
+      "",
+      'local remote = Instance.new("RemoteEvent")',
+      'remote.Name = "PRIMEzRemote"',
+      "remote.Parent = ReplicatedStorage",
+      "",
+      "remote.OnServerEvent:Connect(function(player, ...)",
+      "\t-- ALWAYS validate the player and arguments on the server:",
+      '\t-- if type(arg1) ~= "number" then return end',
+      "end)",
+      "",
+    ].join("\n"),
+  },
+  spec: {
+    extension: "spec.luau",
+    description: "Minimal test-spec skeleton for a module.",
+    content: [
+      "-- PRIMEz template: test spec",
+      "",
+      "return function(description, expect)",
+      '\tdescription("module loads and exports an init function", function()',
+      "\t\tlocal Module = require(game.ReplicatedStorage.Module)",
+      '\t\texpect(type(Module.init) == "function").to.equal(true)',
+      "\tend)",
+      "end",
+      "",
+    ].join("\n"),
+  },
+};
 
 // ---------- Roblox executor bridge (optional, loopback HTTP polling) ----------
 // Adapted from roblox-executor-mcp (MIT, Copyright 2026 upio), HTTP transport
@@ -163,6 +319,9 @@ async function callBridge(type, args, clientId, timeoutSeconds) {
 // client is connected they fall back to the PRIMEz cloud (Guard) /mcp
 // endpoint. Mutating/execution tools are never forwarded to the cloud here.
 const DEFAULT_CLOUD_URL = "https://primez-guard.up.railway.app/mcp";
+// Two-tier remote proxy, mirroring the hub stdio adapter: inspection tools by
+// default, the full cloud catalog (execution and in-game mutations) only with
+// PRIMEZ_MCP_REMOTE_FULL=1.
 const REMOTE_ALLOWLIST = new Set([
   "get_game_info",
   "get_local_player",
@@ -171,7 +330,44 @@ const REMOTE_ALLOWLIST = new Set([
   "find_instances",
   "get_players",
   "get_performance_stats",
+  "list_remotes",
+  "list_scripts",
+  "search_script_source",
+  "get_script_source",
+  "read_console",
+  "read_remote_log",
+  "list_running_scripts",
+  "capture_script",
+  "get_command_history",
+  "luau_check",
+  "analyze_script",
 ]);
+const REMOTE_FULL_EXTRA = new Set([
+  "execute_script",
+  "fire_remote",
+  "invoke_remote",
+  "set_property",
+  "clone_instance",
+  "destroy_instance",
+  "start_remote_spy",
+  "stop_remote_spy",
+  "block_remote",
+  "unblock_remote",
+  "start_http_spy",
+  "stop_http_spy",
+  "read_http_log",
+  "take_screenshot",
+  "press_gui_button",
+  "set_textbox_text",
+]);
+
+function remoteAllowlistFor(env) {
+  return String(env || "").trim() === "1"
+    ? new Set([...REMOTE_ALLOWLIST, ...REMOTE_FULL_EXTRA])
+    : REMOTE_ALLOWLIST;
+}
+
+const remoteFullEnabled = String(process.env.PRIMEZ_MCP_REMOTE_FULL || "").trim() === "1";
 
 function normalizeRemoteUrl(value) {
   let url;
@@ -198,6 +394,7 @@ function normalizeRemoteUrl(value) {
 function createCloudClient() {
   const key = process.env.PRIMEZ_MCP_KEY;
   if (!key) return null;
+  const allowlist = remoteAllowlistFor(process.env.PRIMEZ_MCP_REMOTE_FULL);
   let url;
   try {
     url = normalizeRemoteUrl(process.env.PRIMEZ_MCP_URL || DEFAULT_CLOUD_URL);
@@ -242,13 +439,13 @@ function createCloudClient() {
       if (!cachedTools) {
         const result = await request("tools/list");
         cachedTools = Array.isArray(result && result.tools)
-          ? result.tools.filter((tool) => tool && REMOTE_ALLOWLIST.has(tool.name))
+          ? result.tools.filter((tool) => tool && allowlist.has(tool.name))
           : [];
       }
       return cachedTools;
     },
     async callTool(name, args) {
-      if (!REMOTE_ALLOWLIST.has(name)) throw new Error("This remote tool is not exposed by the PRIMEz local connector.");
+      if (!allowlist.has(name)) throw new Error("This remote tool is not exposed by the PRIMEz local connector.");
       const allowed = await this.listTools();
       if (!allowed.some((tool) => tool.name === name)) throw new Error("The connected PRIMEz server does not advertise this tool.");
       return request("tools/call", { name, arguments: args && typeof args === "object" ? args : {} });
@@ -502,6 +699,138 @@ server.registerTool(
   async ({ code }) => textResult(await luauCheck(code))
 );
 
+// Deep static analysis, mirroring the hub stdio adapter and the cloud MCP.
+server.registerTool(
+  "analyze_script",
+  {
+    title: "Analyze Luau script",
+    description: "Deep static Luau analysis: crash pitfalls (tight loops, unguarded remotes), concat-in-loop, undisconnected connections, loadstring risk, assigned globals, required services and code stats. Nothing is executed.",
+    inputSchema: {
+      code: z.string().max(200_000).describe("Luau/Lua source code to analyze.")
+    }
+  },
+  async ({ code }) => textResult(analyzeLuau(code))
+);
+
+server.registerTool(
+  "write_project_file",
+  {
+    title: "Write project file",
+    description: "Creates or overwrites a text file inside the authorized project. 256 KB limit, extension allowlist, sensitive paths and symlink escapes rejected. Pass overwrite=true to replace an existing file.",
+    inputSchema: {
+      path: z.string().min(1).max(1000).describe("Project-relative file path, e.g. src/server/coins.server.luau."),
+      content: z.string().max(MAX_WRITE_BYTES).describe("UTF-8 text content to write."),
+      overwrite: z.boolean().default(false).describe("Replace the file if it already exists.")
+    }
+  },
+  async ({ path: relativePath, content, overwrite }) => {
+    const outcome = safeWriteFile(root, relativePath, content, { overwrite });
+    return textResult(outcome);
+  }
+);
+
+server.registerTool(
+  "create_script_template",
+  {
+    title: "Create script template",
+    description: "Scaffolds a Luau starter file in the project: module, local_script, server_script or spec. Appends the template extension when the path has none.",
+    inputSchema: {
+      kind: z.enum(["module", "local_script", "server_script", "spec"]).describe("Template to scaffold."),
+      path: z.string().min(1).max(1000).describe("Project-relative target path (extension appended if missing)."),
+      overwrite: z.boolean().default(false).describe("Replace the file if it already exists.")
+    }
+  },
+  async ({ kind, path: relativePath, overwrite }) => {
+    const template = SCRIPT_TEMPLATES[kind];
+    if (!template) {
+      throw new Error("Unknown template kind. Available: " + Object.keys(SCRIPT_TEMPLATES).join(", "));
+    }
+    let target = String(relativePath || "").trim();
+    if (!target) throw new Error("`path` is required.");
+    if (!path.extname(target)) target += template.extension;
+    const outcome = safeWriteFile(root, target, template.content, { overwrite });
+    return textResult({ kind, template: template.description, ...outcome });
+  }
+);
+
+async function recentChanges({ hours = 24, maxFiles = 20 } = {}) {
+  const windowHours = Math.min(168, Math.max(1, Number(hours) || 24));
+  const limit = Math.min(100, Math.max(1, Number(maxFiles) || 20));
+  const cutoff = Date.now() - windowHours * 3600 * 1000;
+  const files = [];
+  async function visit(dir, depth) {
+    if (files.length >= 2000 || depth > 6) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= 2000) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name) && !entry.name.startsWith(".git")) {
+          await visit(path.join(dir, entry.name), depth + 1);
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const full = path.join(dir, entry.name);
+      if (isSensitive(full)) continue;
+      files.push(full);
+    }
+  }
+  await visit(root, 0);
+  const recent = [];
+  for (const full of files) {
+    try {
+      const stat = await fs.stat(full);
+      if (stat.mtimeMs >= cutoff) {
+        recent.push({
+          path: path.relative(root, full).split(path.sep).join("/"),
+          modifiedAgoMin: Math.round((Date.now() - stat.mtimeMs) / 60000),
+          modifiedIso: stat.mtime.toISOString(),
+        });
+      }
+    } catch {}
+  }
+  recent.sort((a, b) => a.modifiedAgoMin - b.modifiedAgoMin);
+  const trimmed = recent.slice(0, limit);
+  let git = { available: false };
+  try {
+    const status = spawnSync("git", ["status", "--short"], { cwd: root, encoding: "utf8", timeout: 5000 });
+    const log = spawnSync("git", ["log", "--oneline", "-10"], { cwd: root, encoding: "utf8", timeout: 5000 });
+    if (!status.error && status.status === 0) {
+      git = {
+        available: true,
+        status: String(status.stdout || "").split("\n").filter(Boolean).slice(0, 30),
+        recentCommits: String(log.stdout || "").split("\n").filter(Boolean).slice(0, 10),
+      };
+    }
+  } catch {}
+  return {
+    windowHours,
+    count: trimmed.length,
+    truncated: recent.length > trimmed.length,
+    files: trimmed,
+    git,
+  };
+}
+
+server.registerTool(
+  "recent_changes",
+  {
+    title: "Recent project changes",
+    description: "Lists recently modified workspace files within a time window, plus git status and recent commits when the project is a git repository.",
+    inputSchema: {
+      hours: z.number().int().min(1).max(168).default(24).describe("Look-back window in hours (max 168)."),
+      max_files: z.number().int().min(1).max(100).default(20).describe("Maximum number of files to return.")
+    }
+  },
+  async (args) => textResult(await recentChanges(args))
+);
+
 // ---------- Roblox bridge tools ----------
 
 server.registerTool(
@@ -716,7 +1045,7 @@ server.registerTool(
     }
   },
   async ({ clientId, timeoutSeconds }) => {
-    return textResult(await callBridge("list-scripts", {}, clientId, timeoutSeconds));
+    return textResult(await dispatchShared("list_scripts", "list-scripts", {}, {}, { clientId, timeoutSeconds }));
   }
 );
 
@@ -733,7 +1062,7 @@ server.registerTool(
     }
   },
   async ({ query, limit, clientId, timeoutSeconds }) => {
-    return textResult(await callBridge("search-script-source", { query, limit }, clientId, timeoutSeconds));
+    return textResult(await dispatchShared("search_script_source", "search-script-source", { query, limit }, { query, limit }, { clientId, timeoutSeconds }));
   }
 );
 
@@ -749,7 +1078,8 @@ server.registerTool(
     }
   },
   async ({ name, clientId, timeoutSeconds }) => {
-    const result = await callBridge("get-script-source", { name, path: name }, clientId, timeoutSeconds);
+    const dispatched = await dispatchShared("get_script_source", "get-script-source", { name, path: name }, { name }, { clientId, timeoutSeconds });
+    const result = dispatched && typeof dispatched === "object" && "result" in dispatched ? dispatched.result : dispatched;
     if (result && typeof result.source === "string" && result.source.length > MAX_SCRIPT_SOURCE_CHARS) {
       result.source = result.source.slice(0, MAX_SCRIPT_SOURCE_CHARS);
       result.truncated = true;
@@ -757,5 +1087,80 @@ server.registerTool(
     return textResult(result);
   }
 );
+
+// ---------- Cloud-only proxy tools (same names as the PRIMEz cloud MCP) ----------
+// Inspection tier: always registered, forwarded to the PRIMEz cloud when
+// PRIMEZ_MCP_KEY is configured. Mutation/execution tier: registered only with
+// PRIMEZ_MCP_REMOTE_FULL=1, matching the hub stdio adapter's two-tier proxy.
+
+const CLOUD_PROXY_SCHEMA = z.looseObject({}).describe("Arguments are forwarded to the PRIMEz cloud tool of the same name.");
+
+function requireCloudClient(name) {
+  if (!cloudClient) {
+    throw new Error(
+      `Tool "${name}" runs through the PRIMEz cloud. Set PRIMEZ_MCP_KEY ` +
+      "(optionally PRIMEZ_MCP_URL, default " + DEFAULT_CLOUD_URL + ") to enable it.",
+    );
+  }
+  return cloudClient;
+}
+
+async function cloudProxyCall(name, args) {
+  const client = requireCloudClient(name);
+  return client.callTool(name, args && typeof args === "object" ? args : {});
+}
+
+const CLOUD_INSPECTION_TOOLS = [
+  ["list_remotes", "Lists RemoteEvent/RemoteFunction/UnreliableRemoteEvent instances found in the DataModel."],
+  ["read_console", "Reads recent client console output (print/warn/error) from the connected session."],
+  ["read_remote_log", "Reads the remote-activity log captured by the cloud remote spy."],
+  ["list_running_scripts", "Lists scripts currently running in the connected session."],
+  ["capture_script", "Captures the source of a script currently running in the session."],
+  ["get_command_history", "Returns the recent PRIMEz command history for the session."],
+];
+
+for (const [proxyName, proxyDescription] of CLOUD_INSPECTION_TOOLS) {
+  server.registerTool(
+    proxyName,
+    {
+      title: proxyName.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()) + " (cloud)",
+      description: proxyDescription + " Forwarded to the PRIMEz cloud MCP; requires PRIMEZ_MCP_KEY.",
+      inputSchema: CLOUD_PROXY_SCHEMA,
+    },
+    (args) => cloudProxyCall(proxyName, args),
+  );
+}
+
+const CLOUD_FULL_TIER_TOOLS = [
+  ["fire_remote", "Fires a RemoteEvent with JSON-safe arguments."],
+  ["invoke_remote", "Invokes a RemoteFunction and returns its result."],
+  ["set_property", "Sets a property on an instance in the live session."],
+  ["clone_instance", "Clones an instance in the live session."],
+  ["destroy_instance", "Destroys an instance in the live session."],
+  ["start_remote_spy", "Starts capturing remote traffic (remote spy)."],
+  ["stop_remote_spy", "Stops the remote spy."],
+  ["block_remote", "Blocks a remote from firing in the client."],
+  ["unblock_remote", "Removes a remote block."],
+  ["start_http_spy", "Starts capturing HttpService requests."],
+  ["stop_http_spy", "Stops the HTTP spy."],
+  ["read_http_log", "Reads captured HttpService requests."],
+  ["take_screenshot", "Captures a screenshot of the client viewport."],
+  ["press_gui_button", "Simulates a GUI button press."],
+  ["set_textbox_text", "Sets the text of a GUI textbox."],
+];
+
+if (remoteFullEnabled) {
+  for (const [proxyName, proxyDescription] of CLOUD_FULL_TIER_TOOLS) {
+    server.registerTool(
+      proxyName,
+      {
+        title: proxyName.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()) + " (cloud, full tier)",
+        description: proxyDescription + " Execution/mutation tool: forwarded to the PRIMEz cloud MCP. Enabled by PRIMEZ_MCP_REMOTE_FULL=1; use only with trusted agents.",
+        inputSchema: CLOUD_PROXY_SCHEMA,
+      },
+      (args) => cloudProxyCall(proxyName, args),
+    );
+  }
+}
 
 await serveStdio(() => server);

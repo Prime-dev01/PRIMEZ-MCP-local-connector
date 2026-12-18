@@ -1,7 +1,7 @@
 {
   "name": "primez-mcp-local-connector",
-  "version": "0.2.0",
-  "description": "Local MCP connector for authorized PRIMEz development projects: workspace file tools, a loopback Roblox executor bridge, and PRIMEz cloud fallback for read-only diagnostics.",
+  "version": "0.3.0",
+  "description": "Local MCP connector for authorized PRIMEz development projects: workspace file tools (read, write, templates, Luau analysis), a loopback Roblox executor bridge, and PRIMEz cloud fallback (inspection by default, full tier with PRIMEZ_MCP_REMOTE_FULL=1).",
   "type": "module",
   "main": "src/index.js",
   "bin": {

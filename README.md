@@ -2,7 +2,8 @@
 
 A local MCP (Model Context Protocol) server over stdio with three layers:
 
-1. **Workspace tools** — read-only, scoped file inspection of an authorized project.
+1. **Workspace tools** — scoped file inspection plus safe writes, Luau
+   templates and deep static analysis of an authorized project.
 2. **Local Roblox bridge** — an optional loopback HTTP bridge for a Roblox
    client running in your executor (register / long-poll / respond), giving
    local execution and inspection without the cloud.
@@ -100,10 +101,16 @@ Rules: local mode only — do not ask for any cloud key. If bridge_status shows 
 
 ## Tools
 
-**Workspace (local files, read-only):**
+**Workspace (local files):**
 `project_info` / `project_overview` (alias), `list_project_files`,
 `read_project_file`, `search_project_text` / `search_project_files` (alias),
-`luau_check` (static syntax/pitfall check; nothing is executed).
+`luau_check` (static syntax/pitfall check), `analyze_script` (deep static
+analysis: crash pitfalls, concat-in-loop, undisconnected connections,
+loadstring risk, globals, services, code stats — nothing is executed),
+`write_project_file` (create/overwrite, 256 KB cap, extension allowlist,
+sensitive paths and symlink escapes rejected), `create_script_template`
+(module / local_script / server_script / spec scaffolds), `recent_changes`
+(recently modified files plus git status/log when available).
 
 **Bridge management:**
 `bridge_status` (listener, connected clients with IDs, cloud state),
@@ -147,21 +154,23 @@ to target one.
 
 ## Security model
 
-- Workspace tools are read-only: no writes, shell, or code execution.
-  Path traversal and symlink escapes are blocked; sensitive filenames
-  (`.env*`, `*secret*`, `*token*`, `*.pem`, `*.key`, `id_rsa`, …) are
-  blocked — note this also blocks innocent files with those substrings.
-  Reads are capped at 256 KiB; listing/search at 100 entries (truncation
-  is reported in the result text).
+- Workspace reads are capped at 256 KiB; listing/search at 100 entries
+  (truncation is reported in the result text). `write_project_file` and
+  `create_script_template` are write-scoped to the workspace: 256 KB cap,
+  extension allowlist, path traversal and symlink escapes are blocked;
+  sensitive filenames (`.env*`, `*secret*`, `*token*`, `*.pem`, `*.key`,
+  `id_rsa`, …) are blocked — note this also blocks innocent files with
+  those substrings. No shell access, no arbitrary file types.
 - The bridge binds **loopback by default** with an optional shared token
   and a 1 MiB body limit. It has **no authentication unless
   `PRIMEZ_BRIDGE_TOKEN` is set — never expose it beyond your machine**
   (no port forwarding / public binds without a token and a tunnel/VPN).
 - `execute_script` / `get_data_by_code` run **arbitrary Luau in the Roblox
   client by design**. Only use with AI clients/prompts you trust.
-- Cloud fallback sends only the read-only allowlist, with the key as a
-  Bearer header (never in the URL). Execution and script-source tools are
-  local-only and are never forwarded.
+- Cloud fallback sends only the inspection allowlist, with the key as a
+  Bearer header (never in the URL). The full cloud tier (execution and
+  in-game mutations) requires `PRIMEZ_MCP_REMOTE_FULL=1`; without it,
+  mutation tools are neither registered nor forwarded.
 - Only point this at projects/clients you own or are authorized to inspect.
 
 ## Development
